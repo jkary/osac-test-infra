@@ -1,0 +1,221 @@
+---
+name: Nightly E2E Tests
+
+on:
+  schedule:
+    # Run at 2 AM UTC every night
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      test_namespace:
+        description: 'Target namespace for tests'
+        required: false
+        default: 'foobar'
+      run_hub_tests:
+        description: 'Run hub creation tests'
+        required: false
+        type: boolean
+        default: true
+      run_vm_tests:
+        description: 'Run VM creation tests'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  ANSIBLE_FORCE_COLOR: '1'
+  ANSIBLE_HOST_KEY_CHECKING: 'False'
+
+jobs:
+  nightly-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq curl
+
+      - name: Install Ansible and dependencies
+        run: |
+          pip install --upgrade pip
+          pip install ansible ansible-lint yamllint
+
+      - name: Install OpenShift CLI
+        run: |
+          OC_VERSION="4.15.0"
+          curl -sLo /tmp/openshift-client-linux.tar.gz \
+            "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          sudo tar -xzf /tmp/openshift-client-linux.tar.gz -C /usr/local/bin/ oc kubectl
+          sudo chmod +x /usr/local/bin/oc /usr/local/bin/kubectl
+          rm /tmp/openshift-client-linux.tar.gz
+          oc version --client
+
+      - name: Install grpcurl
+        run: |
+          GRPCURL_VERSION="1.9.1"
+          curl -sLo /tmp/grpcurl.tar.gz \
+            "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
+          sudo tar -xzf /tmp/grpcurl.tar.gz -C /usr/local/bin/ grpcurl
+          sudo chmod +x /usr/local/bin/grpcurl
+          rm /tmp/grpcurl.tar.gz
+          grpcurl --version
+
+      - name: Install fulfillment-cli
+        env:
+          FULFILLMENT_CLI_URL: ${{ secrets.FULFILLMENT_CLI_URL }}
+        run: |
+          # Download fulfillment-cli from provided URL
+          # This should be a direct download link to the binary
+          if [ -z "$FULFILLMENT_CLI_URL" ]; then
+            echo "::error::FULFILLMENT_CLI_URL secret is not set"
+            exit 1
+          fi
+
+          curl -sLo /tmp/fulfillment-cli "$FULFILLMENT_CLI_URL"
+          sudo mv /tmp/fulfillment-cli /usr/local/bin/fulfillment-cli
+          sudo chmod +x /usr/local/bin/fulfillment-cli
+
+          # Verify installation
+          fulfillment-cli --version || fulfillment-cli --help || echo "fulfillment-cli installed"
+
+      - name: Set up OpenShift credentials
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG_CONTENT }}
+          OCP_SERVER: ${{ secrets.OCP_SERVER }}
+          OCP_TOKEN: ${{ secrets.OCP_TOKEN }}
+        run: |
+          # Create kubeconfig directory
+          mkdir -p ~/.kube
+
+          # Option 1: Use full kubeconfig if provided
+          if [ -n "$KUBECONFIG_CONTENT" ]; then
+            echo "$KUBECONFIG_CONTENT" > ~/.kube/config
+            chmod 600 ~/.kube/config
+          # Option 2: Use server + token to create minimal kubeconfig
+          elif [ -n "$OCP_SERVER" ] && [ -n "$OCP_TOKEN" ]; then
+            oc login "$OCP_SERVER" --token="$OCP_TOKEN" --insecure-skip-tls-verify=true
+          else
+            echo "::error::Either KUBECONFIG_CONTENT or both OCP_SERVER and OCP_TOKEN must be set"
+            exit 1
+          fi
+
+          # Verify connection
+          oc whoami
+          oc cluster-info
+
+      - name: Set up Ansible inventory
+        env:
+          CLUSTER_DOMAIN: ${{ secrets.CLUSTER_DOMAIN }}
+          TEST_NAMESPACE: ${{ inputs.test_namespace || secrets.TEST_NAMESPACE || 'foobar' }}
+        run: |
+          # Create a temporary group_vars override to avoid committing secrets
+          mkdir -p inventory/group_vars
+
+          # Create runtime configuration
+          cat > inventory/group_vars/runtime.yml <<EOF
+          ---
+          # Runtime configuration for GitHub Actions
+          # These values override defaults from all.yml
+
+          cluster_domain_suffix: ${CLUSTER_DOMAIN}
+          test_namespace: ${TEST_NAMESPACE}
+
+          # Use system-installed binaries
+          fulfillment_cli_path: /usr/local/bin/fulfillment-cli
+          EOF
+
+          echo "Runtime configuration created"
+          cat inventory/group_vars/runtime.yml
+
+      - name: Verify test environment
+        run: |
+          echo "=== Environment Verification ==="
+          echo "Ansible version:"
+          ansible --version
+
+          echo -e "\nOpenShift client:"
+          oc version --client
+
+          echo -e "\ngrpcurl:"
+          grpcurl --version
+
+          echo -e "\nfulfillment-cli:"
+          which fulfillment-cli
+
+          echo -e "\nCurrent OpenShift user:"
+          oc whoami
+
+          echo -e "\nTarget namespace:"
+          oc get namespace ${{ inputs.test_namespace || secrets.TEST_NAMESPACE || 'foobar' }} || echo "Namespace may not exist yet"
+
+      - name: Run Hub Creation Tests
+        if: ${{ inputs.run_hub_tests != false }}
+        run: |
+          TEST_HUB_ID="e2e-test-hub-$(date +%s)"
+          echo "Running hub creation test with ID: $TEST_HUB_ID"
+
+          ansible-playbook playbooks/test_hub_creation.yml \
+            -e test_hub_id="$TEST_HUB_ID" \
+            -e test_namespace="${{ inputs.test_namespace || secrets.TEST_NAMESPACE || 'foobar' }}" \
+            -v
+
+      - name: Run VM Creation Tests
+        if: ${{ inputs.run_vm_tests != false }}
+        run: |
+          TEST_VM_ID="e2e-test-vm-$(date +%s)"
+          echo "Running VM creation test with ID: $TEST_VM_ID"
+
+          ansible-playbook playbooks/test_vm_creation.yml \
+            -e test_vm_id="$TEST_VM_ID" \
+            -e test_namespace="${{ inputs.test_namespace || secrets.TEST_NAMESPACE || 'foobar' }}" \
+            -v
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ github.run_number }}
+          path: |
+            /tmp/osac-e2e-testing/*.log
+            /tmp/osac-e2e-testing/*.yaml
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Clean up credentials
+        if: always()
+        run: |
+          # Remove kubeconfig
+          rm -f ~/.kube/config
+
+          # Remove runtime configuration
+          rm -f inventory/group_vars/runtime.yml
+
+          # Clear environment variables (belt and suspenders)
+          unset KUBECONFIG_CONTENT
+          unset OCP_TOKEN
+          unset OCP_SERVER
+
+          echo "Credentials cleaned up"
+
+      - name: Report test results
+        if: always()
+        run: |
+          echo "=== Test Execution Summary ==="
+          echo "Workflow run: ${{ github.run_number }}"
+          echo "Triggered by: ${{ github.event_name }}"
+          echo "Status: ${{ job.status }}"
+
+          if [ -f /tmp/osac-e2e-testing/test-execution.log ]; then
+            echo -e "\nTest execution log:"
+            cat /tmp/osac-e2e-testing/test-execution.log
+          fi

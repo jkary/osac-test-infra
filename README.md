@@ -43,6 +43,23 @@ Execute hub creation test:
 ansible-playbook playbooks/test_hub_creation.yml
 ```
 
+### GitHub Actions (CI/CD)
+
+This repository includes automated nightly testing via GitHub Actions:
+
+**Nightly E2E Tests**: Runs complete hub and VM creation tests against a public-facing OpenShift cluster every night at 2 AM UTC.
+
+- **Setup Guide**: See [.github/NIGHTLY_TESTS_SETUP.md](.github/NIGHTLY_TESTS_SETUP.md) for detailed configuration instructions
+- **Workflow File**: `.github/workflows/nightly-tests.yaml`
+- **Security**: All credentials are stored as GitHub secrets (never committed to the repository)
+
+**Quick Setup**:
+1. Configure required GitHub secrets (see setup guide)
+2. Workflow runs automatically on schedule
+3. Can also be triggered manually via GitHub Actions UI
+
+For detailed setup instructions including credential management and troubleshooting, see the [Nightly Tests Setup Guide](.github/NIGHTLY_TESTS_SETUP.md).
+
 ## Configuration
 
 ### Variables (Found in group_vars/all.yml)
